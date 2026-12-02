@@ -863,6 +863,73 @@ def select_deepseek_v4_mxfp4_moe_backend(
     )
 
 
+def select_rocm_mxfp4_w4a16_moe_backend(
+    config: FusedMoEConfig,
+) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
+    """Select an MXFP4 MoE backend that keeps activations in BF16, for
+    weight-only MXFP4 checkpoints (e.g. compressed-tensors W4A16) on ROCm.
+
+    Prefers AITER's a16w4 kernels (gfx950), then AITER's Triton a16w4 kernel,
+    then emulation; an explicit moe_backend picks among these.
+    Returns `NONE` and a placeholder experts class for requantization sources.
+    """
+    source = Mxfp4MoEKernelOracle.maybe_skip_for_requantization_source()
+    if source is not None:
+        return source
+
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    priority_backends = [
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
+        Mxfp4MoeBackend.EMULATION,
+    ]
+    # AITER_MXFP4_BF16 keeps SiLU activations in BF16 only on AITER's a16w4
+    # route, which takes neither expert masking nor all sizes.
+    if (
+        config.activation == MoEActivation.SILU
+        and not config.moe_parallel_config.use_ep
+        and rocm_aiter_ops.fused_moe_supports_silu_a16w4(
+            config.hidden_dim, config.intermediate_size_per_partition
+        )
+    ):
+        priority_backends.insert(0, Mxfp4MoeBackend.AITER_MXFP4_BF16)
+    oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
+    runner_backend = config.moe_backend
+    if runner_backend != "auto":
+        requested_backends = [
+            b for b in map_mxfp4_backend(runner_backend) if b in priority_backends
+        ]
+        if not requested_backends:
+            raise ValueError(
+                f"moe_backend={runner_backend!r} is not supported for weight-only "
+                "MXFP4 MoE on ROCm. Supported backends for this deployment: "
+                f"{[b.value for b in priority_backends]}."
+            )
+        last_error: Exception | None = None
+        for requested_backend in requested_backends:
+            try:
+                return oracle.return_or_raise(
+                    requested_backend,
+                    kernel_classes=backend_to_kernel_cls(requested_backend),
+                    activation_key=None,
+                )
+            except ValueError as e:
+                last_error = e
+        assert last_error is not None
+        raise last_error
+
+    for backend in priority_backends:
+        kernel_cls, _ = oracle.try_backend(backend, activation_key=None)
+        if kernel_cls is not None:
+            logger.debug_once(oracle.make_log_backend(backend))
+            return backend, kernel_cls
+
+    raise NotImplementedError(
+        "No MXFP4 MoE backend supports the deployment configuration. "
+        f"Candidate backends were: {[b.value for b in priority_backends]}."
+    )
+
+
 def mxfp4_round_up_hidden_size_and_intermediate_size(
     backend: Mxfp4MoeBackend,
     hidden_size: int,
@@ -1599,6 +1666,7 @@ def convert_weight_to_mxfp4_moe_kernel_format(
     activation: MoEActivation | None = None,
     use_separated_a4w4: bool = False,
     activation_key: QuantKey | None = None,
+    bf16_activations: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -1611,6 +1679,11 @@ def convert_weight_to_mxfp4_moe_kernel_format(
 
     Supports CUTLASS, DeepGEMM, FlashInfer, TRTLLM MXFP8, Triton and Marlin
     backends.
+
+    `bf16_activations` keeps the activations of weight-only checkpoints in
+    BF16: AITER_MXFP4_BF16 then shuffles for AITER's a16w4 kernels with gate and
+    up separated, instead of the interleaved layout it runs with FP8
+    activations.
     """
     is_gfx1250 = False
     if current_platform.is_rocm():
@@ -1824,14 +1897,17 @@ def convert_weight_to_mxfp4_moe_kernel_format(
         if w2_bias is not None:
             w2_bias = w2_bias.data.to(torch.float32)
 
-        if activation == MoEActivation.SITU:
+        if activation == MoEActivation.SITU or bf16_activations:
             from aiter.utility.fp4_utils import e8m0_shuffle
 
             from vllm._aiter_ops import rocm_aiter_ops
 
             fp4_dtype = torch.float4_e2m1fn_x2
             e8m0_dtype = torch.float8_e8m0fnu
-            guinterleave = rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
+            guinterleave = (
+                activation == MoEActivation.SITU
+                and rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
+            )
             w13 = rocm_aiter_ops.shuffle_weight_a16w4(
                 w13_weight.data.view(fp4_dtype), 16, guinterleave
             )
@@ -1848,6 +1924,8 @@ def convert_weight_to_mxfp4_moe_kernel_format(
             w2_scale = e8m0_shuffle(w2_scale_raw.view(-1, w2_scale_raw.shape[-1]))
             w13.is_shuffled = True
             w2.is_shuffled = True
+            # Read by AITER and by rocm_aiter_fused_experts to pick gate_mode.
+            w13.gate_up_interleave = guinterleave
             return (w13, w2, w13_scale, w2_scale, w13_bias, w2_bias)
 
         import os

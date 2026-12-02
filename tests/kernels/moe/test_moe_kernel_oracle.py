@@ -902,6 +902,68 @@ def test_mxfp4_marlin_moe_runs_w4a4_as_w4a16_unless_strict(monkeypatch, strict):
         )
 
 
+@pytest.mark.parametrize(
+    ("moe_backend", "silu_a16w4", "supported", "expected"),
+    [
+        ("auto", True, {"AITER_MXFP4_BF16", "AITER_TRITON_MXFP4_BF16"}, 0),
+        # AITER builds without a SiLU a16w4 kernel would quantize activations.
+        ("auto", False, {"AITER_MXFP4_BF16", "AITER_TRITON_MXFP4_BF16"}, 1),
+        ("auto", True, set(), 2),
+        ("aiter", True, {"AITER_MXFP4_BF16", "AITER_TRITON_MXFP4_BF16"}, 0),
+        ("aiter", False, {"AITER_MXFP4_BF16", "AITER_TRITON_MXFP4_BF16"}, 1),
+        ("aiter_triton_mxfp4_bf16", True, {"AITER_TRITON_MXFP4_BF16"}, 1),
+        ("emulation", True, {"AITER_MXFP4_BF16"}, 2),
+        ("aiter_triton_mxfp4_bf16", True, set(), "does not support"),
+        ("marlin", True, set(), "not supported for weight-only MXFP4"),
+        ("aiter_mxfp4_fp8", True, set(), "not supported for weight-only MXFP4"),
+    ],
+)
+def test_rocm_mxfp4_w4a16_backend_keeps_bf16_activations(
+    monkeypatch, moe_backend, silu_a16w4, supported, expected
+):
+    """Weight-only MXFP4 MoE on ROCm only selects BF16-activation backends:
+    AITER (a16w4) when AITER runs SiLU a16w4 kernels, then AITER Triton, then
+    emulation; an explicit moe_backend picks among them."""
+    backends = [
+        Mxfp4MoeBackend.AITER_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
+        Mxfp4MoeBackend.EMULATION,
+    ]
+    kernels = {
+        backend: type(backend.value, (TritonExperts,), {}) for backend in backends
+    }
+    for backend, kernel in kernels.items():
+        is_supported = (
+            backend == Mxfp4MoeBackend.EMULATION or backend.value in supported
+        )
+        monkeypatch.setattr(
+            kernel,
+            "is_supported_config",
+            staticmethod(
+                lambda *_, ok=is_supported: (ok, None if ok else "does not support")
+            ),
+        )
+    monkeypatch.setattr(
+        mxfp4_oracle,
+        "backend_to_kernel_cls",
+        lambda backend: [kernels[backend]] if backend in kernels else [],
+    )
+    monkeypatch.setattr(
+        rocm_aiter_ops, "fused_moe_supports_silu_a16w4", lambda *_: silu_a16w4
+    )
+    config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
+    config.moe_backend = moe_backend
+
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
+            mxfp4_oracle.select_rocm_mxfp4_w4a16_moe_backend(config)
+        return
+    assert mxfp4_oracle.select_rocm_mxfp4_w4a16_moe_backend(config) == (
+        backends[expected],
+        kernels[backends[expected]],
+    )
+
+
 def test_rdna3_int4_int8_experts_check_the_activation_key():
     """The int8-activation experts serve only a kInt8Dynamic32Sym request,
     unlike their weight-only Triton WNA16 parent."""

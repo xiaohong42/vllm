@@ -22,6 +22,7 @@ This file only keeps the MoE-shaped integration angle for those helpers.
 
 import importlib
 import math
+import os
 import warnings
 from typing import Any, NamedTuple
 from unittest import mock
@@ -917,6 +918,128 @@ def test_aiter_mxfp4_w4a16_intermediate_pad_reaching_aiter(
         )
 
     assert fused_moe_mock.call_args.kwargs["intermediate_pad"] == expected_pad
+
+
+@pytest.mark.parametrize(
+    ("gate_up_interleave", "expected_gate_mode", "expected_q_dtype_a"),
+    [
+        # a16w4 layout of weight-only checkpoints: BF16 activations.
+        (False, "separated", torch.bfloat16),
+        # Interleaved layout (FP8 activations via AITER_BF16_FP8_MOE_BOUND).
+        (True, "interleave", None),
+        (None, "interleave", None),
+    ],
+)
+def test_aiter_mxfp4_w4a16_separated_weights_keep_bf16_activations(
+    gate_up_interleave: bool | None,
+    expected_gate_mode: str,
+    expected_q_dtype_a: torch.dtype | None,
+):
+    """MXFP4 weights shuffled for the a16w4 kernels with gate and up separated
+    (`bf16_activations` in oracle/mxfp4.py) run with gate_mode separated and
+    unquantized activations; other W4A16 layouts keep AITER's choice."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        mxfp4_w4a16_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        derive_aiter_quant_type,
+        mxfp4_w4a16_extra_kwargs,
+        rocm_aiter_fused_experts,
+    )
+
+    _assert_aiter_supported()
+    moe_config = make_dummy_moe_config(
+        num_experts=4, experts_per_token=2, hidden_dim=256, intermediate_size=256
+    )
+    quant_config = mxfp4_w4a16_moe_quant_config(
+        w1_scale=torch.empty(0, device="cuda"),
+        w2_scale=torch.empty(0, device="cuda"),
+    )
+    hidden_states = torch.zeros(8, 256, dtype=torch.bfloat16, device="cuda")
+    w1 = torch.empty(0, device="cuda")
+    if gate_up_interleave is not None:
+        w1.gate_up_interleave = gate_up_interleave
+
+    with mock.patch.object(
+        rocm_aiter_ops, "fused_moe", return_value=hidden_states
+    ) as fused_moe_mock:
+        rocm_aiter_fused_experts(
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=torch.empty(0, device="cuda"),
+            topk_weights=torch.ones(8, 2, device="cuda"),
+            topk_ids=torch.zeros(8, 2, dtype=torch.int32, device="cuda"),
+            moe_config=moe_config,
+            quant_type=derive_aiter_quant_type(quant_config),
+            activation=MoEActivation.SILU,
+            quant_config=quant_config,
+            **mxfp4_w4a16_extra_kwargs(quant_config, moe_config),
+        )
+
+    kwargs = fused_moe_mock.call_args.kwargs
+    assert kwargs["gate_mode"] == expected_gate_mode
+    assert kwargs["q_dtype_a"] == expected_q_dtype_a
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="AITER a16w4 MXFP4 MoE is gfx950-only")
+def test_aiter_mxfp4_bf16_activations_conversion_keeps_gate_up_separated(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`bf16_activations` shuffles AITER_MXFP4_BF16 weights for the a16w4
+    kernels with gate and up separated and leaves AITER's process-global
+    BF16/FP8 activation bound alone."""
+    from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        convert_weight_to_mxfp4_moe_kernel_format,
+    )
+
+    _assert_aiter_supported()
+    monkeypatch.delenv("AITER_BF16_FP8_MOE_BOUND", raising=False)
+    num_experts, hidden, intermediate = 4, 512, 384
+    w13 = torch.randint(
+        0, 256, (num_experts, 2 * intermediate, hidden // 2), dtype=torch.uint8
+    )
+    w2 = torch.randint(
+        0, 256, (num_experts, hidden, intermediate // 2), dtype=torch.uint8
+    )
+    w13_scale = torch.randint(
+        118, 130, (num_experts, 2 * intermediate, hidden // 32), dtype=torch.uint8
+    )
+    w2_scale = torch.randint(
+        118, 130, (num_experts, hidden, intermediate // 32), dtype=torch.uint8
+    )
+
+    out_w13, out_w2, out_w13_scale, _, _, _ = convert_weight_to_mxfp4_moe_kernel_format(
+        mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_BF16,
+        layer=torch.nn.Module(),
+        w13_weight=w13,
+        w2_weight=w2,
+        w13_weight_scale=w13_scale,
+        w2_weight_scale=w2_scale,
+        activation=MoEActivation.SILU,
+        bf16_activations=True,
+    )
+
+    fp4, e8m0 = torch.float4_e2m1fn_x2, torch.float8_e8m0fnu
+    assert "AITER_BF16_FP8_MOE_BOUND" not in os.environ
+    assert out_w13.gate_up_interleave is False
+    assert out_w13.is_shuffled and out_w2.is_shuffled
+    expected_w13 = shuffle_weight_a16w4(w13.view(fp4), 16, False)
+    expected_w13_scale = shuffle_scale_a16w4(
+        w13_scale.view(e8m0).view(-1, hidden // 32), num_experts, False
+    )
+    expected_w2 = shuffle_weight_a16w4(w2.view(fp4), 16, False)
+    assert torch.equal(out_w13.view(torch.uint8), expected_w13.view(torch.uint8))
+    assert torch.equal(
+        out_w13_scale.view(torch.uint8), expected_w13_scale.view(torch.uint8)
+    )
+    assert torch.equal(out_w2.view(torch.uint8), expected_w2.view(torch.uint8))
 
 
 @pytest.mark.skipif(

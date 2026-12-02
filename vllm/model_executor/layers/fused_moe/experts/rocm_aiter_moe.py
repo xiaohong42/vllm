@@ -444,6 +444,15 @@ def rocm_aiter_fused_experts(
             if rocm_aiter_ops.is_fused_moe_situv2_gate_up_interleaved()
             else GateMode.SEPARATED.value
         )
+    elif (
+        quant_config.use_mxfp4_w4a16
+        and getattr(w1, "gate_up_interleave", None) is False
+    ):
+        # Weight-only MXFP4 shuffled for the a16w4 kernels with gate and up
+        # separated (oracle/mxfp4.py, `bf16_activations`): AITER must not
+        # quantize the activations.
+        gate_mode = GateMode.SEPARATED.value
+        q_dtype_a = torch.bfloat16
     elif gate_mode_override is not None:
         gate_mode = gate_mode_override
     elif activation_interleave is not None:

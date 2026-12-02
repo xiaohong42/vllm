@@ -17,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     select_mxfp4_moe_backend,
+    select_rocm_mxfp4_w4a16_moe_backend,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Dynamic,
@@ -173,6 +174,34 @@ def test_w4a4_dispatches_to_emulation_with_moe_backend(mxfp4_oracle_config):
     config = _make_w4a4_moe_config(moe_backend="emulation")
     backend, experts_cls = select_mxfp4_moe_backend(
         config, activation_key=kMxfp4Dynamic
+    )
+    assert backend == Mxfp4MoeBackend.EMULATION
+    assert experts_cls is not None
+
+
+@pytest.mark.skipif(not ROCM_GFX950, reason="Requires GFX950 (mi355x)")
+@pytest.mark.skipif(not ROCM_AITER_SUPPORTED, reason="Requires supported AITER")
+def test_w4a16_dispatches_to_aiter_with_bf16_activations(enable_rocm_aiter):
+    """Weight-only MXFP4 (W4A16) selects AITER a16w4 when this AITER build runs
+    SiLU a16w4 kernels on BF16 activations, else AITER's Triton a16w4 kernel."""
+    config = _make_w4a4_moe_config()
+    backend, experts_cls = select_rocm_mxfp4_w4a16_moe_backend(config)
+    expected = (
+        Mxfp4MoeBackend.AITER_MXFP4_BF16
+        if rocm_aiter_ops.fused_moe_supports_silu_a16w4(
+            config.hidden_dim, config.intermediate_size_per_partition
+        )
+        else Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
+    )
+    assert backend == expected
+    assert experts_cls is not None
+
+
+@pytest.mark.skipif(not ROCM_GFX950, reason="Requires GFX950 (mi355x)")
+@pytest.mark.parametrize("moe_backend", ["auto", "emulation"])
+def test_w4a16_falls_back_to_emulation(disable_rocm_aiter, moe_backend):
+    backend, experts_cls = select_rocm_mxfp4_w4a16_moe_backend(
+        _make_w4a4_moe_config(moe_backend=moe_backend)
     )
     assert backend == Mxfp4MoeBackend.EMULATION
     assert experts_cls is not None

@@ -3321,6 +3321,42 @@ class rocm_aiter_ops:
 
         return "quant_dtype_a" in inspect.signature(fused_moe).parameters
 
+    @classmethod
+    @if_aiter_supported
+    @functools.cache
+    def fused_moe_supports_silu_a16w4(
+        cls, hidden_size: int, intermediate_size: int
+    ) -> bool:
+        """Whether AITER's fused_moe runs SiLU on BF16 activations (quant_dtype_a
+        bf16) on its a16w4 kernels for MXFP4 weights shuffled with gate and up
+        separated, at these sizes.
+
+        Builds without that route run such a call on CK 2-stage kernels, which
+        quantize the activations to FP4 or fail.
+        """
+        if not cls.fused_moe_supports_quant_dtype_a():
+            return False
+        try:
+            from aiter import ActivationType, QuantType, dtypes
+            from aiter.fused_moe import _can_reroute_mxfp4_to_flydsl
+            from aiter.ops.flydsl.moe_common import GateMode
+        except ImportError:
+            return False
+        return _can_reroute_mxfp4_to_flydsl(
+            model_dim=hidden_size,
+            inter_dim=intermediate_size,
+            dtype=dtypes.bf16,
+            q_dtype_a=dtypes.bf16,
+            q_dtype_w=dtypes.fp4x2,
+            q_type=QuantType.per_1x32,
+            activation=ActivationType.Silu,
+            is_shuffled=True,
+            use_g1u1=True,
+            doweight_stage1=False,
+            gate_mode=GateMode.SEPARATED,
+            gate_up_interleave=False,
+        )
+
     @staticmethod
     def _probe_dsv4_i384_fhmoe_capability(num_tokens: int) -> bool:
         """Probe AITER's CSV-backed DSV4 native-I384 FHMoE contract."""
