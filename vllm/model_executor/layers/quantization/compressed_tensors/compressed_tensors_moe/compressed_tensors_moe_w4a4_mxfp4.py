@@ -14,6 +14,7 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     mxfp4_moe_quant_config,
+    mxfp4_w4a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsMxfp4,
@@ -31,11 +32,14 @@ from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     B12X_BACKENDS,
     FLASHINFER_MOE_EP_MXFP4_BACKENDS,
+    TRITON_BACKENDS,
     Mxfp4MoeBackend,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
     select_mxfp4_moe_backend,
+    select_rocm_mxfp4_w4a16_moe_backend,
+    triton_weight,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa E501
     CompressedTensorsMoEMethod,
@@ -59,11 +63,15 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(CompressedTensorsMoEMethod):
         self.group_size = 32
         self.mxfp4_backend = Mxfp4MoeBackend.MARLIN
         self.experts_cls: type[mk.FusedMoEExperts] | None = None
+        # Triton-format backends keep their swizzled scales here.
+        self.w13_precision_config = None
+        self.w2_precision_config = None
 
         # Backend selection must match the weight preparation below: CUTLASS
         # swizzles scales, DeepGEMM packs scales, b12x and XPU consume checkpoint
-        # packing, Marlin repacks weights and scales, and the megakernels take
-        # the checkpoint tensors as they are.
+        # packing, Marlin repacks weights and scales, the megakernels take the
+        # checkpoint tensors as they are, and the ROCm backends (BF16
+        # activations) convert through the MXFP4 oracle.
         self.use_cutlass_mxfp4 = CutlassExpertsMxfp4._supports_current_device()
         if (
             moe.moe_backend == "b12x"
@@ -77,6 +85,10 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(CompressedTensorsMoEMethod):
         elif self.use_cutlass_mxfp4:
             logger.info_once("Using CutlassExpertsMxfp4 for MXFP4 MoE")
             self.experts_cls = CutlassExpertsMxfp4
+        elif current_platform.is_rocm():
+            self.mxfp4_backend, self.experts_cls = select_rocm_mxfp4_w4a16_moe_backend(
+                moe
+            )
         elif current_platform.is_xpu():
             self.mxfp4_backend = Mxfp4MoeBackend.XPU
             self.experts_cls = XPUExpertsMxFp4
@@ -166,14 +178,23 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(CompressedTensorsMoEMethod):
                 w1_scale=layer.w13_weight_scale,
                 w2_scale=layer.w2_weight_scale,
             )
+        if self.mxfp4_backend in TRITON_BACKENDS:
+            w1_scale = self.w13_precision_config
+            w2_scale = self.w2_precision_config
         else:
-            # b12x selects W4A8 or W4A16; XPU uses W4A4; Marlin uses W4A16.
-            return make_mxfp4_moe_quant_config(
-                mxfp4_backend=self.mxfp4_backend,
-                w1_scale=layer.w13_weight_scale,
-                w2_scale=layer.w2_weight_scale,
-                layer=layer,
-            )
+            w1_scale = layer.w13_weight_scale
+            w2_scale = layer.w2_weight_scale
+        if self.mxfp4_backend == Mxfp4MoeBackend.EMULATION:
+            # The generic EMULATION config is W4A4; dequantize the weights only.
+            return mxfp4_w4a16_moe_quant_config(w1_scale=w1_scale, w2_scale=w2_scale)
+        # b12x selects W4A8 or W4A16; XPU uses W4A4; Marlin and the ROCm
+        # backends use W4A16.
+        return make_mxfp4_moe_quant_config(
+            mxfp4_backend=self.mxfp4_backend,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            layer=layer,
+        )
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
         move_parameter(layer, "w13_weight_packed", "w13_weight")
@@ -224,6 +245,30 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(CompressedTensorsMoEMethod):
             replace_parameter(layer, "w2_weight", w2)
             replace_parameter(layer, "w13_weight_scale", w13_scale)
             replace_parameter(layer, "w2_weight_scale", w2_scale)
+        elif current_platform.is_rocm():
+            w13, w2, w13_scale, w2_scale, _, _ = (
+                convert_weight_to_mxfp4_moe_kernel_format(
+                    mxfp4_backend=self.mxfp4_backend,
+                    layer=layer,
+                    w13_weight=layer.w13_weight,
+                    w2_weight=layer.w2_weight,
+                    w13_weight_scale=layer.w13_weight_scale,
+                    w2_weight_scale=layer.w2_weight_scale,
+                    activation=layer.activation,
+                    bf16_activations=True,
+                )
+            )
+            if self.mxfp4_backend in TRITON_BACKENDS:
+                # The swizzled tensors already live in the params' storage.
+                layer.w13_weight_triton = w13
+                layer.w2_weight_triton = w2
+                self.w13_precision_config = w13_scale
+                self.w2_precision_config = w2_scale
+            else:
+                replace_parameter(layer, "w13_weight", w13)
+                replace_parameter(layer, "w2_weight", w2)
+                replace_parameter(layer, "w13_weight_scale", w13_scale)
+                replace_parameter(layer, "w2_weight_scale", w2_scale)
         elif self.mxfp4_backend in B12X_BACKENDS or current_platform.is_xpu():
             pass
         else:
@@ -270,4 +315,31 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(CompressedTensorsMoEMethod):
             apply_router_weight_on_input=layer.apply_router_weight_on_input,
             shared_experts=shared_experts,
             shared_experts_input=shared_experts_input,
+        )
+
+    def apply_monolithic(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor | UnfinalizedMoEOutput:
+        assert self.is_monolithic
+        assert self.moe_kernel is not None
+        return self.moe_kernel.apply_monolithic(
+            hidden_states=x,
+            w1=triton_weight(layer, "w13_weight"),
+            w2=triton_weight(layer, "w2_weight"),
+            router_logits=router_logits,
+            activation=layer.activation,
+            global_num_experts=layer.global_num_experts,
+            expert_map=layer.expert_map,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            num_expert_group=layer.num_expert_group,
+            topk_group=layer.topk_group,
+            e_score_correction_bias=layer.e_score_correction_bias,
+            routed_scaling_factor=layer.routed_scaling_factor,
+            routing_sink=layer.routing_sink,
+            input_ids=input_ids,
+            hash_indices_table=layer.hash_indices_table,
         )

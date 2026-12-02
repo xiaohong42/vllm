@@ -1353,3 +1353,46 @@ def test_mxfp4_moe_with_mxfp4_inputs_keeps_w4a4_method(monkeypatch):
     )
 
     assert isinstance(layer.quant_method, CompressedTensorsW4A4Mxfp4MoEMethod)
+
+
+def test_weight_only_mxfp4_moe_on_rocm_keeps_bf16_activations(monkeypatch):
+    """Weight-only MXFP4 MoE (W4A16) on ROCm selects a BF16-activation MXFP4
+    backend instead of the CUDA-only Marlin, and emulation dequantizes only
+    the weights."""
+    from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
+        CutlassExpertsMxfp4,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.ocp_mx_emulation_moe import (
+        OCP_MXQuantizationEmulationTritonExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4a4_mxfp4 as w4a4_mxfp4,
+    )
+
+    layer = _mxfp4_moe_layer(monkeypatch, None)
+    assert isinstance(
+        layer.quant_method, w4a4_mxfp4.CompressedTensorsW4A4Mxfp4MoEMethod
+    )
+    selected = []
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(
+        CutlassExpertsMxfp4, "_supports_current_device", staticmethod(lambda: False)
+    )
+    monkeypatch.setattr(
+        w4a4_mxfp4,
+        "select_rocm_mxfp4_w4a16_moe_backend",
+        lambda moe: (
+            selected.append(moe)
+            or (Mxfp4MoeBackend.EMULATION, OCP_MXQuantizationEmulationTritonExperts)
+        ),
+    )
+
+    method = w4a4_mxfp4.CompressedTensorsW4A4Mxfp4MoEMethod(layer.moe_config)
+
+    assert selected == [layer.moe_config]
+    assert method.mxfp4_backend == Mxfp4MoeBackend.EMULATION
+    assert method.experts_cls is OCP_MXQuantizationEmulationTritonExperts
+    quant_config = method.get_fused_moe_quant_config(layer)
+    assert quant_config.use_mxfp4_w4a16
+    assert quant_config.w1_scale is layer.w13_weight_scale
